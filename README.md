@@ -18,12 +18,12 @@ This project demonstrates how to build a complete agent loop directly with Pytho
 
 ## Features and Capabilities
 
-- **Live Product Research**: Searches the web via Tavily and returns titles, URLs, and summarized content from top search results.
-- **Discount Calculation**: Computes exact discount amounts and final prices with input validation for price and discount percentage ranges.
-- **Budget Verification**: Determines whether a product fits within a given budget and calculates the exact extra amount required when over budget.
+- **Live Product Research**: Searches the web via Tavily and returns structured JSON containing titles, URLs, extracted `price` and `currency` fields (when uniquely identified), and snippet content.
+- **Discount Calculation**: Computes exact discount amounts and final prices with currency normalization (`INR`, `USD`, `EUR`, `GBP`) and input validation.
+- **Currency-Safe Budget Verification**: Compares normalized currencies before checking affordability, blocks mismatched comparisons (e.g., `USD` vs `INR`), and returns exact `remaining_budget` or `extra_amount_required`.
 - **Multi-Tool Calling**: Automatically selects and executes one or multiple tools in a single request when the prompt requires combined tasks.
 - **Bounded Agent Loop**: Runs up to `max_iteration=10` iterations to prevent infinite tool-calling loops.
-- **Graceful Error Handling**: Catches search and calculation exceptions and returns descriptive messages back to the LLM instead of crashing.
+- **Graceful Error Handling**: Catches search and calculation exceptions and returns readable JSON `{"error": "..."}` messages back to the LLM instead of crashing.
 - **Interactive CLI**: Accepts user queries directly from the terminal and prints tool execution progress and the final answer.
 
 ---
@@ -79,39 +79,42 @@ The loop runs for up to `max_iteration = 10` iterations. If the limit is reached
 
 ## Custom Python Tools
 
-All three tools are defined in [main.py](main.py) and registered in `AVAILABLE_TOOLS` alongside their JSON schemas in `tools`.
+All three tools are defined in [main.py](main.py), registered in `AVAILABLE_TOOLS` alongside their JSON schemas in `tools`, and return structured JSON strings so downstream tools receive exact numeric values and currencies instead of parsing plain text.
+
+### Helper Functions
+
+- `normalize_currency(currency: str | None) -> str | None`: Maps common symbols and aliases (e.g., `₹`, `Rs.`, `rupees` → `INR`; `$` → `USD`; `€` → `EUR`; `£` → `GBP`).
+- `extract_price_and_currency(title: str, content: str) -> tuple[float | None, str | None]`: Uses regex extraction on the title first, then content, ignoring budget/filter/discount/EMI phrases (such as `under ₹60,000`, `Save ₹5,000`, or `₹2,499/month`). Returns `(None, None)` when no single unambiguous price is found.
 
 ### 1. `product_search(query: str) -> str`
 
 Searches the web for current product information, prices, specifications, and reviews.
 
 - Calls `tavily.search(query=query, max_results=4, search_depth="basic")`.
-- Formats each returned entry with its `Title`, `URL`, and `Content`, separated by blank lines.
-- If an error occurs, returns `Search Failed: <error>`.
+- Returns JSON with a `results` list where each item contains `title`, `url`, `price`, `currency`, and `content`.
+- Sets `price` and `currency` to `null` when no unique exact price is found instead of guessing.
+- If an error occurs, returns `{"error": "Search Failed: <error>"}`.
 
-### 2. `calculate_discount(price: float, discount_percentage: float) -> str`
+### 2. `calculate_discount(price: float, discount_percentage: float, currency: str = "INR") -> str`
 
-Calculates the discount amount and final price for a product.
+Calculates the discount amount and final price for a product with explicit currency tracking.
 
-- Validates that `price >= 0` (otherwise returns `"Price cannot be negative"`).
-- Validates that `0 <= discount_percentage <= 100` (otherwise returns `"Discount must be between 0 and 100"`).
-- Computes:
-  - `discount_amount = price * (discount_percentage / 100)`
-  - `final_price = price - discount_amount`
-- Returns the formatted breakdown:
-  - `Original Price: Rs.<price>`
-  - `Discount Amount: Rs.<discount_amount>`
-  - `Final Amount: Rs.<final_price>`
-- Catches unexpected exceptions and returns `Calculation Failed: <error>`.
+- Normalizes and validates `currency` (`INR`, `USD`, `EUR`, or `GBP`).
+- Validates that `price >= 0` and `0 <= discount_percentage <= 100`.
+- Computes `discount_amount = round(price * (discount_percentage / 100), 2)` and `final_price = round(price - discount_amount, 2)`.
+- Returns JSON with `currency`, `original_price`, `discount_percentage`, `discount_amount`, and `final_price`.
+- Returns `{"error": "..."}` for invalid inputs or unexpected exceptions.
 
-### 3. `check_budget(price: float, budget: float) -> str`
+### 3. `check_budget(price: float, budget: float, price_currency: str = "INR", budget_currency: str = "INR") -> str`
 
-Checks whether a product price fits within the user's budget.
+Checks whether a product price fits within the user's budget while preventing cross-currency bugs.
 
-- Validates that both `price >= 0` and `budget >= 0` (otherwise returns `"Price and budget cannot be negative"`).
-- If `price <= budget`, returns `"Product is Affordable"`.
-- If `price > budget`, calculates `extra_amt = price - budget` and returns `Over budget you need to pay Rs.<extra_amt> extra`.
-- Catches unexpected exceptions and returns `Calculation Failed: <error>`.
+- Normalizes and validates both `price_currency` and `budget_currency` (`INR`, `USD`, `EUR`, or `GBP`).
+- Validates that both `price >= 0` and `budget >= 0`.
+- If `price_currency != budget_currency`, returns a readable JSON error instead of comparing mismatched currencies (e.g., `USD` vs `INR`).
+- If `price <= budget`, returns JSON with `affordable: true`, `currency`, `price`, `budget`, and `remaining_budget`.
+- If `price > budget`, returns JSON with `affordable: false`, `currency`, `price`, `budget`, and `extra_amount_required`.
+- Returns `{"error": "..."}` for invalid inputs or unexpected exceptions.
 
 ---
 
@@ -257,25 +260,32 @@ Enter your product research, discount, or budget question and press Enter. The a
 
 ---
 
+### Test 5 – Currency Mismatch Guard (v2)
+
+- Calling `check_budget(699, 60000, "USD", "INR")` returns a readable error JSON indicating a currency mismatch (`USD` vs `INR`) instead of reporting the product as affordable.
+
+---
+
 ## Limitations and Future Improvements
 
 ### Current Limitations
 
 - **Single-turn CLI**: Each run accepts one prompt via `input()` without retaining conversation history across separate questions.
+- **Regex-based price extraction**: `extract_price_and_currency()` only extracts a price when a single unambiguous price is found; multi-product comparison pages or articles with multiple prices return `price: null, currency: null`.
+- **No automatic currency conversion**: `check_budget()` safely blocks mismatched currency comparisons (`USD` vs `INR`) but does not fetch live exchange rates yet.
 - **Basic web search depth**: `product_search()` uses `search_depth="basic"` with `max_results=4`, which may miss detailed retailer listings or real-time stock/price changes.
-- **No explicit remaining-budget string in `check_budget()`**: When affordable, `check_budget()` returns `"Product is Affordable"`, leaving the LLM to compute the remaining budget difference in its explanation.
 - **No argument or JSON validation recovery**: Malformed JSON from `json.loads(tool_call.function.arguments)` or missing/wrong parameter types are not separately caught inside the loop.
 - **No API retry logic or rate-limit handling**: Transient Groq or Tavily API errors are not retried automatically.
-- **No `.env.example` or automated unit test suite** yet.
+- **No `.env.example` template** yet.
 - **Dependency naming note**: `pyproject.toml`/`uv.lock` references `tavily>=1.1.0`, whereas `requirements.txt` uses `tavily-python`.
 
 ### Future Improvements
 
+- Add live exchange-rate lookup so `check_budget()` can optionally convert currencies when explicitly requested.
 - Add multi-turn conversational memory in the CLI loop.
-- Return the exact remaining balance from `check_budget()` when a product is affordable.
 - Add error handling for JSON parsing and invalid tool arguments inside `run_agent()`.
 - Add retry logic with backoff for transient network or API rate-limit errors.
-- Support price comparison across multiple retailers and currency formatting.
-- Add unit tests for `calculate_discount()` and `check_budget()` (plus mocked tests for `product_search()`).
+- Support structured product scraping or retailer APIs for exact live prices across multiple sellers.
+- Expand unit and integration tests (including mocked `run_agent()` loop tests).
 - Provide a `.env.example` template and align `pyproject.toml` with `requirements.txt`.
 - Build an optional web UI for interactive product research sessions.
